@@ -28,9 +28,8 @@ import java.nio.file.Path
  * fused search (the session pages over the in-memory fused list); all other methods
  * (facets, snippets, title prefix) delegate to the lexical engine.
  *
- * Falls back to pure lexical when: the model/vector index is absent, OR the filters
- * are not supported by the dense index (categoryFilter / lineIds). Book / base-book
- * filters ARE supported by both paths.
+ * Falls back to pure lexical when the model/vector index is absent or a category
+ * filter is passed directly. Book and line filters apply to both paths.
  *
  * Dense-only hits (lines the lexical path missed) are turned into full [LineHit]s via
  * [resolveLine], supplied by the caller (fetches title + text + snippet by line id).
@@ -124,14 +123,12 @@ class HybridSearchEngine(
         baseBookOnly: Boolean,
         mode: SearchMode,
     ): SearchSession? {
-        if (query.isBlank()) return null
+        if (query.isBlank() || lineIds?.isEmpty() == true) return null
         if (mode != SearchMode.SMART || SearchQueryParser.parse(query).hasExactPhrases) {
             return lexical.openSession(query, near, bookFilter, categoryFilter, bookIds, lineIds, baseBookOnly, mode)
         }
-        // Dense index supports book / base-book filters only. For category/line filters
-        // (or when dense isn't configured), use pure lexical to stay correct. The model
-        // itself is loaded lazily in fuse() — denseConfigured is a cheap no-load check.
-        val denseOk = denseConfigured && categoryFilter == null && lineIds == null
+        // The model is loaded lazily in fuse(); denseConfigured only checks for the files.
+        val denseOk = denseConfigured && categoryFilter == null
         if (!denseOk) {
             val session = lexical.openSession(query, near, bookFilter, categoryFilter, bookIds, lineIds, baseBookOnly)
                 ?: return null
@@ -140,7 +137,7 @@ class HybridSearchEngine(
             }
         }
         val effBookIds = bookIds ?: bookFilter?.let { listOf(it) }
-        return HybridSession(query, near, effBookIds, baseBookOnly, optionsProvider())
+        return HybridSession(query, near, effBookIds, baseBookOnly, optionsProvider(), lineIds?.toSet())
     }
 
     override fun searchBooksByTitlePrefix(query: String, limit: Int): List<Long> =
@@ -256,9 +253,10 @@ class HybridSearchEngine(
         baseOnly: Boolean,
         role: SeforimEmbedder.Role = SeforimEmbedder.Role.QUERY,
         options: SemanticSearchOptions = optionsProvider(),
+        lineIds: Set<Long>? = null,
     ): FusedResult = coroutineScope {
         val lexicalTask = async(Dispatchers.IO) {
-            lexical.openSession(query, near = near, bookIds = bookIds, baseBookOnly = baseOnly)
+            lexical.openSession(query, near = near, bookIds = bookIds, lineIds = lineIds, baseBookOnly = baseOnly)
                 ?.use { it.nextPage(options.candidates, snippets = false)?.hits ?: emptyList() } ?: emptyList()
         }
         ensureDense()   // first call loads the model off-main (covered by the search spinner)
@@ -279,7 +277,7 @@ class HybridSearchEngine(
                 val qVec = if (options.cacheQueries) queryCache.embed(query, role, emb::embedClean) else emb.embed(query, role)
                 queryVector = qVec
                 val context = currentCoroutineContext()
-                vs.search(qVec, options.copy(maximumResults = null), baseOnly, bookIds, context::ensureActive)
+                vs.search(qVec, options.copy(maximumResults = null), baseOnly, bookIds, lineIds, context::ensureActive)
             }
         } catch (e: CancellationException) {
             throw e
@@ -338,6 +336,7 @@ class HybridSearchEngine(
         private val bookIds: Collection<Long>?,
         private val baseOnly: Boolean,
         private val options: SemanticSearchOptions,
+        private val lineIds: Set<Long>?,
     ) : SearchSession {
         override var effectiveMode: SearchMode = SearchMode.SMART
             private set
@@ -345,7 +344,7 @@ class HybridSearchEngine(
         private var pages: RankedSearchResults? = null
 
         override suspend fun nextPage(limit: Int, snippets: Boolean): SearchPage? {
-            val all = fused ?: fuse(query, near, bookIds, baseOnly, options = options).also { fused = it }
+            val all = fused ?: fuse(query, near, bookIds, baseOnly, options = options, lineIds = lineIds).also { fused = it }
             effectiveMode = if (all.queryVector != null) SearchMode.SMART else SearchMode.FLEXIBLE
             val results = pages ?: RankedSearchResults(all.ranking) { lineId, bookId ->
                 resolveLine(lineId, bookId, query)
